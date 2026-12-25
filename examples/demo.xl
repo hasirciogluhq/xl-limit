@@ -1,0 +1,19 @@
+// The examples of README.md; test/demo.out holds what this prints.
+from "std" import println, String
+from "../index" import KeyedLimiter, Limiter, perMinute, perSecond, Quota
+
+@entry fn main() -> i32 {
+    local limiter = Limiter(perMinute(2))
+    for i in 1..=3 { println("request {}: {}", i, limiter.allow() ? "ok" : "too many") }
+
+    local logins = KeyedLimiter(Quota { count: 5, perMs: 60000, burst: 1 })
+    for name in ["ada", "alan", "ada"] {
+        local user = String(*name)
+        if logins.allow(&user) { println("{} may try", *name) } else { println("{} has to wait", *name) }
+    }
+
+    local slow = Limiter(Quota { count: 100, perMs: 1000, burst: 1 })
+    for i in 0..3 { slow.wait() }           // 10 ms apart
+    println("done")
+    return 0
+}

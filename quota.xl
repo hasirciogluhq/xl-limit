@@ -1,0 +1,61 @@
+// How much is allowed, and the arithmetic every limiter shares.
+//
+// A token bucket: it holds up to `burst` tokens, each request takes one, and they come back at a steady rate. It is computed as the
+// generic cell rate algorithm (https://en.wikipedia.org/wiki/Generic_cell_rate_algorithm), which keeps one number per bucket, the
+// time at which it is full again, and needs neither a timer nor fractions of a token.
+
+/// `count` requests in every `perMs` milliseconds, at most `burst` of them at once.
+export struct Quota {
+    count: u32          // at least 1; 0 counts as 1
+    perMs: i64
+    burst: u32          // the same
+}
+
+export fn perSecond(count: u32) -> Quota { return Quota { count: count, perMs: 1000, burst: count } }
+export fn perMinute(count: u32) -> Quota { return Quota { count: count, perMs: 60000, burst: count } }
+export fn perHour(count: u32) -> Quota { return Quota { count: count, perMs: 3600000, burst: count } }
+
+const FARTHEST: i64 = 2000000000000000000       // about 63 years in nanoseconds; sums of a few of them fit an i64
+
+/// A quota in nanoseconds.
+export struct Pace {
+    interval: i64       // until one token is back
+    depth: i64          // until an empty bucket is full
+    burst: u32
+}
+
+export fn paceOf(quota: Quota) -> Pace {
+    local count = (quota.count > 0 ? quota.count : 1) as i64
+    local perMs = quota.perMs < FARTHEST / 1000000 ? quota.perMs : FARTHEST / 1000000
+    local interval = perMs * 1000000 / count
+    if interval < 1 { interval = 1 }
+    local burst = (quota.burst > 0 ? quota.burst : 1) as i64
+    if burst > FARTHEST / interval { burst = FARTHEST / interval }
+    return Pace { interval: interval, depth: interval * burst, burst: burst as u32 }
+}
+
+impl Pace {
+    /// The time at which a bucket is full again that was to be full at `full` and gives `n` more tokens at `now`.
+    fn after(self: *Pace, full: i64, now: i64, n: u32) -> i64 {
+        local start = full > now ? full : now
+        local more = n as i64 > FARTHEST / self.interval ? FARTHEST : self.interval * (n as i64)
+        return start < 3 * FARTHEST ? start + more : start          // a debt that long never grows further
+    }
+
+    /// How many nanoseconds are left at `now` until a bucket that is full at `full` holds no debt; 0 or less for none.
+    fn debt(self: *Pace, full: i64, now: i64) -> i64 {
+        return full - now - self.depth
+    }
+
+    /// How many tokens such a bucket holds.
+    fn left(self: *Pace, full: i64, now: i64) -> u32 {
+        if full <= now { return self.burst }
+        local free = self.depth - (full - now)
+        return free > 0 ? (free / self.interval) as u32 : 0
+    }
+}
+
+/// Whole milliseconds that last at least `ns` nanoseconds.
+export fn toMs(ns: i64) -> i64 {
+    return ns > 0 ? (ns + 999999) / 1000000 : 0
+}

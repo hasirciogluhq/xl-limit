@@ -1,0 +1,167 @@
+// Unit tests: the bucket, the waits, the keys and threads that share a limiter.
+from "std" import String, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, fmtAppend
+from "std" import Thread, threadStart, threadJoin, threadValid, sysClockNanos
+from "../index" import Quota, perSecond, perMinute, perHour, Limiter, KeyedLimiter
+
+global clock: i64 = 0
+
+fn testClock() -> i64 { return clock }
+
+/// Sets the clock to `ms` milliseconds.
+fn at(ms: i64) { clock = 1000000000 + ms * 1000000 }
+
+fn limiter(quota: Quota) -> Limiter {
+    at(0)
+    local l = Limiter(quota)
+    l.now = testClock
+    return l
+}
+
+/// How many requests in a row are allowed.
+fn drain(l: *Limiter) -> i64 {
+    local n: i64 = 0
+    while n < 100000 && l.allow() { n++ }
+    return n
+}
+
+fn filling(t: *T) {
+    local l = limiter(perSecond(10))
+    expectEq(t, l.remaining() as i64, 10)
+    expectEq(t, drain(&l), 10)
+    expectEq(t, l.remaining() as i64, 0)
+    at(99)
+    expectFalse(t, l.allow())
+    at(100)
+    expectEq(t, drain(&l), 1)
+    at(350)
+    expectEq(t, l.remaining() as i64, 2)
+    expectEq(t, drain(&l), 2)
+    at(60000)
+    expectEq(t, drain(&l), 10)
+    l.reset()
+    expectEq(t, drain(&l), 10)
+}
+
+fn bursts(t: *T) {
+    local l = limiter(Quota { count: 60, perMs: 60000, burst: 5 })
+    expectEq(t, drain(&l), 5)
+    at(3000)
+    expectEq(t, drain(&l), 3)
+    at(60000)
+    expectTrue(t, l.allow(4))
+    expectFalse(t, l.allow(2))
+    expectEq(t, l.remaining() as i64, 1)
+    expectFalse(t, l.allow(6))
+}
+
+/// The average never goes over the quota.
+fn steady(t: *T) {
+    local l = limiter(Quota { count: 7, perMs: 1000, burst: 1 })
+    local allowed: i64 = 0
+    for ms in 0..60000 {
+        at(ms as i64)
+        if l.allow() { allowed++ }
+    }
+    expectTrue(t, allowed <= 420 && allowed >= 415)
+}
+
+fn waiting(t: *T) {
+    local l = limiter(Quota { count: 10, perMs: 1000, burst: 2 })
+    expectEq(t, l.retryAfter(), 0)
+    expectEq(t, l.reserve(2), 0)
+    expectEq(t, l.retryAfter(), 100)
+    expectEq(t, l.reserve(1), 100)
+    expectEq(t, l.reserve(3), 400)
+    at(150)
+    expectEq(t, l.retryAfter(), 350)
+    at(499)
+    expectFalse(t, l.allow())
+    at(500)
+    expectTrue(t, l.allow())
+}
+
+fn extremes(t: *T) {
+    local none = limiter(Quota { count: 0, perMs: 1000, burst: 0 })
+    expectEq(t, drain(&none), 1)
+    local slow = limiter(Quota { count: 1, perMs: 9223372036854775807, burst: 4294967295 })
+    expectEq(t, drain(&slow), 1)
+    for i in 0..10 { slow.reserve(4294967295) }
+    expectFalse(t, slow.allow())
+    local fast = limiter(perSecond(4294967295))
+    expectEq(t, drain(&fast), 100000)
+    expectEq(t, drain(&limiter(perHour(3))), 3)
+}
+
+fn keys(t: *T) {
+    at(0)
+    local l = KeyedLimiter(perMinute(2))
+    l.now = testClock
+    local a = String("a")
+    local b = String("b")
+    expectTrue(t, l.allow(&a) && l.allow(&a))
+    expectFalse(t, l.allow(&a))
+    expectEq(t, l.retryAfter(&a), 30000)
+    expectEq(t, l.retryAfter(&b), 0)
+    expectTrue(t, l.allow(&b))
+    expectEq(t, l.remaining(&a) as i64, 0)
+    expectEq(t, l.remaining(&b) as i64, 1)
+    at(30000)
+    l.prune()
+    expectEq(t, l.length() as i64, 1)
+    expectTrue(t, l.allow(&a))
+    expectFalse(t, l.allow(&a))
+    l.reset(&a)
+    expectTrue(t, l.allow(&a, 2))
+}
+
+/// Keys that come once do not pile up.
+fn forgetting(t: *T) {
+    local l = KeyedLimiter(perSecond(1))
+    l.now = testClock
+    local most: usize = 0
+    for i in 0..20000 {
+        at(i as i64)
+        local key = String()
+        fmtAppend(&key, "{}", i)
+        l.allow(&key)
+        if l.length() > most { most = l.length() }
+    }
+    expectTrue(t, most <= 2048)
+}
+
+global granted: i32 = 0
+
+fn worker(arg: *void) {
+    local shared = arg as *Limiter
+    for i in 0..5000 { if shared.allow() { __builtin_atomicAdd(&granted, 1, MemoryOrder.seqCst) } }
+}
+
+fn threads(t: *T) {
+    local l = limiter(perHour(7000))
+    local running = [Thread { }; 4]
+    for i in 0..4 { running[i] = threadStart(worker, &l as *void) }
+    for i in 0..4 { if threadValid(running[i]) { threadJoin(running[i]) } }
+    expectEq(t, granted, 7000)
+}
+
+fn blocking(t: *T) {
+    local l = Limiter(Quota { count: 100, perMs: 1000, burst: 1 })
+    local start = sysClockNanos()
+    for i in 0..4 { l.wait() }
+    expectTrue(t, sysClockNanos() - start >= 30000000)
+}
+
+@entry fn main() -> i32 {
+    local s = Suite { }
+    suiteInit(&s)
+    test(&s, "a bucket fills", filling)
+    test(&s, "bursts", bursts)
+    test(&s, "the average", steady)
+    test(&s, "waits", waiting)
+    test(&s, "extreme quotas", extremes)
+    test(&s, "keys", keys)
+    test(&s, "old keys go", forgetting)
+    test(&s, "threads", threads)
+    test(&s, "blocking", blocking)
+    return suiteRun(&s)
+}

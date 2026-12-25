@@ -1,0 +1,94 @@
+// The same limit for each of many keys: one per address, user or API key.
+from "std" import HashMap, Mutex, String, mutexLock, mutexUnlock, sysClockNanos
+from "quota" import Quota, Pace, paceOf, toMs
+
+const FIRST_PRUNE: usize = 1024
+
+/// Threads may share it through a pointer. A key takes memory only until its bucket is full again.
+export class KeyedLimiter {
+    pace: Pace
+    full: HashMap<String, i64>      // when the bucket of a key is full again; a key that is not here has a full one
+    pruneAt: usize                  // the size at which full buckets are looked for again
+    now: fn() -> i64                // the clock, in nanoseconds; a test can put its own here
+    lock: Mutex
+
+    fn init(self, quota: Quota) {
+        self.pace = paceOf(quota)
+        self.full = HashMap<String, i64>()
+        self.pruneAt = FIRST_PRUNE
+        self.now = sysClockNanos
+        self.lock = Mutex { }
+    }
+
+    /// Whether one more request of `key` may go now. A request that may not go takes nothing.
+    fn allow(self, key: *String) -> bool {
+        return self.allow(key, 1)
+    }
+
+    /// `allow` for something that costs `n`. More than the burst is never allowed.
+    fn allow(self, key: *String, n: u32) -> bool {
+        if n > self.pace.burst { return false }
+        mutexLock(&self.lock)
+        local now = self.now()
+        local full = self.pace.after(self.fullAt(key), now, n)
+        local ok = self.pace.debt(full, now) <= 0
+        if ok {
+            if self.full.length() >= self.pruneAt { self.sweep(now) }
+            self.full.put(key.clone(), full)
+        }
+        mutexUnlock(&self.lock)
+        return ok
+    }
+
+    /// How many milliseconds are left until `allow` would say yes; 0 for now. Takes nothing.
+    fn retryAfter(self, key: *String) -> i64 {
+        mutexLock(&self.lock)
+        local now = self.now()
+        local debt = self.pace.debt(self.pace.after(self.fullAt(key), now, 1), now)
+        mutexUnlock(&self.lock)
+        return toMs(debt)
+    }
+
+    /// How many requests of `key` may go at once now.
+    fn remaining(self, key: *String) -> u32 {
+        mutexLock(&self.lock)
+        local left = self.pace.left(self.fullAt(key), self.now())
+        mutexUnlock(&self.lock)
+        return left
+    }
+
+    fn reset(self, key: *String) {
+        mutexLock(&self.lock)
+        self.full.remove(key.clone())
+        mutexUnlock(&self.lock)
+    }
+
+    /// How many keys it holds.
+    fn length(self) -> usize {
+        mutexLock(&self.lock)
+        local n = self.full.length()
+        mutexUnlock(&self.lock)
+        return n
+    }
+
+    /// Forgets the keys whose buckets are full again. `allow` does this by itself whenever the number of keys has doubled.
+    fn prune(self) {
+        mutexLock(&self.lock)
+        self.sweep(self.now())
+        mutexUnlock(&self.lock)
+    }
+
+    fn fullAt(self, key: *String) -> i64 {
+        local found = self.full.get(key.clone())
+        return found.isSome() ? *found.unwrap() : 0
+    }
+
+    fn sweep(self, now: i64) {
+        local kept = HashMap<String, i64>()
+        for entry in self.full.iter() {
+            if *entry.1 > now { kept.put(entry.0.clone(), *entry.1) }
+        }
+        self.full = kept
+        self.pruneAt = self.full.length() * 2 > FIRST_PRUNE ? self.full.length() * 2 : FIRST_PRUNE
+    }
+}

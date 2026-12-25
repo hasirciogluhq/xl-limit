@@ -1,0 +1,78 @@
+// One limit shared by everything that asks this limiter.
+from "std" import Mutex, mutexLock, mutexUnlock, sysClockNanos
+from "quota" import Quota, Pace, paceOf, toMs
+from "sleep" import sleepMs
+
+/// Threads may share a limiter through a pointer.
+export class Limiter {
+    pace: Pace
+    full: i64               // when the bucket is full again, in nanoseconds of the clock
+    now: fn() -> i64        // the clock; a test can put its own here
+    lock: Mutex
+
+    fn init(self, quota: Quota) {
+        self.pace = paceOf(quota)
+        self.full = 0
+        self.now = sysClockNanos
+        self.lock = Mutex { }
+    }
+
+    /// Whether one more request may go now. A request that may not go takes nothing.
+    fn allow(self) -> bool {
+        return self.allow(1)
+    }
+
+    /// `allow` for something that costs `n`. More than the burst is never allowed.
+    fn allow(self, n: u32) -> bool {
+        if n > self.pace.burst { return false }
+        mutexLock(&self.lock)
+        local now = self.now()
+        local full = self.pace.after(self.full, now, n)
+        local ok = self.pace.debt(full, now) <= 0
+        if ok { self.full = full }
+        mutexUnlock(&self.lock)
+        return ok
+    }
+
+    /// Takes `n` in any case and says after how many milliseconds they may be used, so callers get their turns in order.
+    fn reserve(self, n: u32) -> i64 {
+        mutexLock(&self.lock)
+        local now = self.now()
+        self.full = self.pace.after(self.full, now, n)
+        local debt = self.pace.debt(self.full, now)
+        mutexUnlock(&self.lock)
+        return toMs(debt)
+    }
+
+    /// Blocks the calling thread until its request may go.
+    fn wait(self) {
+        self.wait(1)
+    }
+
+    fn wait(self, n: u32) {
+        sleepMs(self.reserve(n))
+    }
+
+    /// How many milliseconds are left until `allow` would say yes; 0 for now. Takes nothing.
+    fn retryAfter(self) -> i64 {
+        mutexLock(&self.lock)
+        local now = self.now()
+        local debt = self.pace.debt(self.pace.after(self.full, now, 1), now)
+        mutexUnlock(&self.lock)
+        return toMs(debt)
+    }
+
+    /// How many requests may go at once now.
+    fn remaining(self) -> u32 {
+        mutexLock(&self.lock)
+        local left = self.pace.left(self.full, self.now())
+        mutexUnlock(&self.lock)
+        return left
+    }
+
+    fn reset(self) {
+        mutexLock(&self.lock)
+        self.full = 0
+        mutexUnlock(&self.lock)
+    }
+}
