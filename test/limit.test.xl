@@ -1,7 +1,7 @@
 // Unit tests: the bucket, the waits, the keys and threads that share a limiter.
 from "std" import String, Suite, T, suiteInit, test, suiteRun, expectEq, expectTrue, expectFalse, fmtAppend
 from "std" import Thread, threadStart, threadJoin, threadValid, sysClockNanos
-from "../index" import Quota, perSecond, perMinute, perHour, Limiter, KeyedLimiter
+from "../src/index" import Quota, perSecond, perMinute, perHour, Limiter, KeyedLimiter
 
 global clock: i64 = 0
 
