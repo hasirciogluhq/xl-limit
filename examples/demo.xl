@@ -1,6 +1,6 @@
 // The examples of README.md; test/demo.out holds what this prints.
 from "std" import println, String
-from "../index" import KeyedLimiter, Limiter, perMinute, perSecond, Quota
+from "../src/index" import KeyedLimiter, Limiter, perMinute, perSecond, Quota
 
 @entry fn main() -> i32 {
     local limiter = Limiter(perMinute(2))

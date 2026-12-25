@@ -1,5 +1,6 @@
 [package]
 name = "xl-limit"
 description = "Rate limits, for a whole program or per key"
+root = "src"
 
 [dependencies]
